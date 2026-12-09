@@ -16,7 +16,7 @@ Notes on source data assumptions:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -59,26 +59,74 @@ def _validate_group_by(group_by: Sequence[str] | None) -> list[str]:
     return cols
 
 
+def _normalize_date_param(value: date | datetime | str | None) -> str | None:
+    """Converts a date/datetime/string value to ISO YYYY-MM-DD."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
+
+
+def _merge_single_and_seq(single: str | None, seq: Sequence[str] | None) -> list[str]:
+    """Combines optional single-value and sequence filters into a deduplicated list."""
+    items: list[str] = []
+    if single is not None:
+        items.append(single)
+    if seq:
+        items.extend(seq)
+    return list(dict.fromkeys(items))
+
+
 def _build_filter_clause(
     site_name: str | None = None,
     request_month: str | None = None,
     mapped_priority: str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    mapped_priorities: Sequence[str] | None = None,
     table_alias: str = "f",
 ) -> tuple[str, list[object]]:
-    """Builds parameterized WHERE conditions for common dimensional filters."""
+    """Builds parameterized WHERE conditions for common dimensional and date filters."""
     clauses: list[str] = []
     params: list[object] = []
     prefix = f"{table_alias}." if table_alias else ""
 
-    if site_name is not None:
-        clauses.append(f"{prefix}site_name = ?")
-        params.append(site_name)
+    sites = _merge_single_and_seq(site_name, site_names)
+    if sites:
+        placeholders = ", ".join(["?"] * len(sites))
+        clauses.append(f"{prefix}site_name IN ({placeholders})")
+        params.extend(sites)
+
+    if category_names:
+        cats = list(dict.fromkeys(category_names))
+        placeholders = ", ".join(["?"] * len(cats))
+        clauses.append(f"{prefix}category_name IN ({placeholders})")
+        params.extend(cats)
+
+    priorities = _merge_single_and_seq(mapped_priority, mapped_priorities)
+    if priorities:
+        placeholders = ", ".join(["?"] * len(priorities))
+        clauses.append(f"{prefix}mapped_priority IN ({placeholders})")
+        params.extend(priorities)
+
     if request_month is not None:
         clauses.append(f"{prefix}request_month = ?")
         params.append(request_month)
-    if mapped_priority is not None:
-        clauses.append(f"{prefix}mapped_priority = ?")
-        params.append(mapped_priority)
+
+    start_iso = _normalize_date_param(start_date)
+    if start_iso is not None:
+        clauses.append(f"{prefix}raised_date >= CAST(? AS DATE)")
+        params.append(start_iso)
+
+    end_iso = _normalize_date_param(end_date)
+    if end_iso is not None:
+        clauses.append(f"{prefix}raised_date <= CAST(? AS DATE)")
+        params.append(end_iso)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return where_sql, params
@@ -100,11 +148,57 @@ def _execute_df(
             conn.close()
 
 
+def get_filter_options(
+    db_path: Path | str = DEFAULT_DB_PATH,
+    con: duckdb.DuckDBPyConnection | None = None,
+) -> dict[str, object]:
+    """Returns available date bounds and dimension values for interactive filters."""
+    bounds = _execute_df(
+        "SELECT MIN(raised_date) AS min_date, MAX(raised_date) AS max_date FROM fact_requests;",
+        db_path=db_path,
+        con=con,
+    )
+    sites = _execute_df(
+        "SELECT site_name FROM dim_site ORDER BY is_contracted DESC, site_name;",
+        db_path=db_path,
+        con=con,
+    )["site_name"].tolist()
+    categories = _execute_df(
+        "SELECT category_name FROM dim_category ORDER BY mapped_priority, category_name;",
+        db_path=db_path,
+        con=con,
+    )["category_name"].tolist()
+    priorities = _execute_df(
+        "SELECT DISTINCT mapped_priority FROM dim_category ORDER BY mapped_priority;",
+        db_path=db_path,
+        con=con,
+    )["mapped_priority"].tolist()
+    months = _execute_df(
+        "SELECT DISTINCT request_month FROM fact_requests ORDER BY request_month;",
+        db_path=db_path,
+        con=con,
+    )["request_month"].tolist()
+
+    return {
+        "min_date": pd.to_datetime(bounds.loc[0, "min_date"]).date(),
+        "max_date": pd.to_datetime(bounds.loc[0, "max_date"]).date(),
+        "sites": sites,
+        "categories": categories,
+        "priorities": priorities,
+        "months": months,
+    }
+
+
 def get_request_volume(
     group_by: Sequence[str] | None = None,
     site_name: str | None = None,
     request_month: str | None = None,
     mapped_priority: str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    mapped_priorities: Sequence[str] | None = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     con: duckdb.DuckDBPyConnection | None = None,
 ) -> pd.DataFrame:
@@ -114,6 +208,11 @@ def get_request_volume(
         site_name=site_name,
         request_month=request_month,
         mapped_priority=mapped_priority,
+        start_date=start_date,
+        end_date=end_date,
+        site_names=site_names,
+        category_names=category_names,
+        mapped_priorities=mapped_priorities,
         table_alias="",
     )
 
@@ -144,6 +243,11 @@ def get_resolution_time_stats(
     site_name: str | None = None,
     request_month: str | None = None,
     mapped_priority: str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    mapped_priorities: Sequence[str] | None = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     con: duckdb.DuckDBPyConnection | None = None,
 ) -> pd.DataFrame:
@@ -153,6 +257,11 @@ def get_resolution_time_stats(
         site_name=site_name,
         request_month=request_month,
         mapped_priority=mapped_priority,
+        start_date=start_date,
+        end_date=end_date,
+        site_names=site_names,
+        category_names=category_names,
+        mapped_priorities=mapped_priorities,
         table_alias="",
     )
     completed_filter = "WHERE is_completed" if not where_sql else f"{where_sql} AND is_completed"
@@ -182,6 +291,11 @@ def get_open_backlog_stats(
     site_name: str | None = None,
     request_month: str | None = None,
     mapped_priority: str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    mapped_priorities: Sequence[str] | None = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     con: duckdb.DuckDBPyConnection | None = None,
 ) -> pd.DataFrame:
@@ -195,15 +309,26 @@ def get_open_backlog_stats(
         site_name=site_name,
         request_month=request_month,
         mapped_priority=mapped_priority,
-        table_alias="",
+        start_date=start_date,
+        end_date=end_date,
+        site_names=site_names,
+        category_names=category_names,
+        mapped_priorities=mapped_priorities,
+        table_alias="f",
     )
-    open_filter = "WHERE NOT is_completed" if not where_sql else f"{where_sql} AND NOT is_completed"
+    open_filter = (
+        "WHERE NOT f.is_completed" if not where_sql else f"{where_sql} AND NOT f.is_completed"
+    )
 
     select_dims = ", ".join(dims) + ", " if dims else ""
     group_sql = f"GROUP BY {', '.join(dims)}" if dims else ""
     order_sql = f"ORDER BY {', '.join(dims)}" if dims else ""
 
-    as_of_expr = "CAST(? AS TIMESTAMP)" if as_of_ts is not None else "(SELECT MAX(raised_ts) FROM fact_requests)"
+    as_of_expr = (
+        "CAST(? AS TIMESTAMP)"
+        if as_of_ts is not None
+        else "(SELECT MAX(raised_ts) FROM fact_requests)"
+    )
     params: list[object] = []
     if as_of_ts is not None:
         as_of_value = as_of_ts.isoformat(sep=" ") if isinstance(as_of_ts, datetime) else str(as_of_ts)
@@ -221,7 +346,7 @@ def get_open_backlog_stats(
                 GREATEST(DATE_DIFF('second', f.raised_ts, r.as_of_ts) / 3600.0, 0.0) AS age_hrs
             FROM fact_requests f
             CROSS JOIN ref r
-            {open_filter.replace('WHERE ', 'WHERE ', 1)}
+            {open_filter}
         )
         SELECT
             {select_dims}
@@ -244,6 +369,11 @@ def get_sla_compliance(
     site_name: str | None = None,
     request_month: str | None = None,
     mapped_priority: str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    mapped_priorities: Sequence[str] | None = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     con: duckdb.DuckDBPyConnection | None = None,
 ) -> pd.DataFrame:
@@ -259,6 +389,11 @@ def get_sla_compliance(
         site_name=site_name,
         request_month=request_month,
         mapped_priority=mapped_priority,
+        start_date=start_date,
+        end_date=end_date,
+        site_names=site_names,
+        category_names=category_names,
+        mapped_priorities=mapped_priorities,
         table_alias="",
     )
     sla_filter = (
@@ -305,6 +440,11 @@ def get_sla_compliance(
 def get_monthly_site_penalty_statement(
     request_month: str | None = None,
     site_name: str | None = None,
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    mapped_priorities: Sequence[str] | None = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     con: duckdb.DuckDBPyConnection | None = None,
 ) -> pd.DataFrame:
@@ -313,21 +453,52 @@ def get_monthly_site_penalty_statement(
     Computes P1/P2/P3 SLA breach counts and gross penalties for each contracted site
     and month, then caps ``net_payable_penalty_rs`` at ``dim_site.monthly_cap_rs``.
     """
-    clauses: list[str] = []
-    params: list[object] = []
-    if request_month is not None:
-        clauses.append("m.request_month = ?")
-        params.append(request_month)
-    if site_name is not None:
-        clauses.append("s.site_name = ?")
-        params.append(site_name)
+    req_where_sql, req_params = _build_filter_clause(
+        site_name=site_name,
+        request_month=request_month,
+        start_date=start_date,
+        end_date=end_date,
+        site_names=site_names,
+        category_names=category_names,
+        mapped_priorities=mapped_priorities,
+        table_alias="",
+    )
+    sla_req_filter = (
+        "WHERE sla_target_hrs IS NOT NULL"
+        if not req_where_sql
+        else f"{req_where_sql} AND sla_target_hrs IS NOT NULL"
+    )
 
-    extra_filter = f"AND {' AND '.join(clauses)}" if clauses else ""
+    month_clauses: list[str] = []
+    month_params: list[object] = []
+    if request_month is not None:
+        month_clauses.append("request_month = ?")
+        month_params.append(request_month)
+    start_iso = _normalize_date_param(start_date)
+    if start_iso is not None:
+        month_clauses.append("raised_date >= CAST(? AS DATE)")
+        month_params.append(start_iso)
+    end_iso = _normalize_date_param(end_date)
+    if end_iso is not None:
+        month_clauses.append("raised_date <= CAST(? AS DATE)")
+        month_params.append(end_iso)
+    month_filter = f"WHERE {' AND '.join(month_clauses)}" if month_clauses else ""
+
+    sites = _merge_single_and_seq(site_name, site_names)
+    site_params: list[object] = []
+    site_filter = ""
+    if sites:
+        placeholders = ", ".join(["?"] * len(sites))
+        site_filter = f"AND s.site_name IN ({placeholders})"
+        site_params.extend(sites)
+
+    params = [*month_params, *req_params, *site_params]
 
     sql = f"""
         WITH active_months AS (
             SELECT DISTINCT request_month
             FROM fact_requests
+            {month_filter}
         ),
         breach_agg AS (
             SELECT
@@ -344,7 +515,7 @@ def get_monthly_site_penalty_statement(
                 COALESCE(SUM(penalty_rate_rs) FILTER (WHERE is_sla_breached AND mapped_priority = 'P3'), 0)::BIGINT AS p3_penalty_rs,
                 COALESCE(SUM(penalty_rate_rs) FILTER (WHERE is_sla_breached), 0)::BIGINT AS gross_penalty_rs
             FROM fact_requests
-            WHERE sla_target_hrs IS NOT NULL
+            {sla_req_filter}
             GROUP BY request_month, site_name
         )
         SELECT
@@ -371,8 +542,143 @@ def get_monthly_site_penalty_statement(
             ON m.request_month = b.request_month
             AND s.site_name = b.site_name
         WHERE s.is_contracted
-        {extra_filter}
+        {site_filter}
         ORDER BY m.request_month, s.site_name
+    """
+    return _execute_df(sql, params=params, db_path=db_path, con=con)
+
+
+def get_daily_volume_and_backlog_trend(
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    mapped_priorities: Sequence[str] | None = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    con: duckdb.DuckDBPyConnection | None = None,
+) -> pd.DataFrame:
+    """Returns daily raised/completed volume and end-of-day open backlog trend."""
+    # Filter dimensional attributes across all history so cumulative backlog is exact.
+    dim_where_sql, dim_params = _build_filter_clause(
+        site_names=site_names,
+        category_names=category_names,
+        mapped_priorities=mapped_priorities,
+        table_alias="",
+    )
+
+    range_clauses: list[str] = []
+    range_params: list[object] = []
+    start_iso = _normalize_date_param(start_date)
+    if start_iso is not None:
+        range_clauses.append("cal_date >= CAST(? AS DATE)")
+        range_params.append(start_iso)
+    end_iso = _normalize_date_param(end_date)
+    if end_iso is not None:
+        range_clauses.append("cal_date <= CAST(? AS DATE)")
+        range_params.append(end_iso)
+    range_sql = f"WHERE {' AND '.join(range_clauses)}" if range_clauses else ""
+
+    params = [*dim_params, *range_params]
+
+    sql = f"""
+        WITH filtered AS (
+            SELECT
+                raised_date,
+                completed_date,
+                is_completed,
+                is_sla_breached
+            FROM fact_requests
+            {dim_where_sql}
+        ),
+        daily_raised AS (
+            SELECT
+                raised_date AS cal_date,
+                COUNT(*)::BIGINT AS requests_raised,
+                COUNT(*) FILTER (WHERE is_sla_breached)::BIGINT AS sla_breached_cohort
+            FROM filtered
+            GROUP BY raised_date
+        ),
+        daily_completed AS (
+            SELECT
+                completed_date AS cal_date,
+                COUNT(*)::BIGINT AS requests_completed
+            FROM filtered
+            WHERE is_completed
+            GROUP BY completed_date
+        ),
+        active_cal AS (
+            SELECT cal_date
+            FROM dim_calendar
+            WHERE cal_date <= (SELECT MAX(raised_date) FROM fact_requests)
+        ),
+        cumulative AS (
+            SELECT
+                c.cal_date,
+                COALESCE(r.requests_raised, 0)::BIGINT AS requests_raised,
+                COALESCE(d.requests_completed, 0)::BIGINT AS requests_completed,
+                COALESCE(r.sla_breached_cohort, 0)::BIGINT AS sla_breached_cohort,
+                (
+                    SUM(COALESCE(r.requests_raised, 0)) OVER (ORDER BY c.cal_date)
+                    - SUM(COALESCE(d.requests_completed, 0)) OVER (ORDER BY c.cal_date)
+                )::BIGINT AS open_backlog_eod
+            FROM active_cal c
+            LEFT JOIN daily_raised r
+                ON c.cal_date = r.cal_date
+            LEFT JOIN daily_completed d
+                ON c.cal_date = d.cal_date
+        )
+        SELECT *
+        FROM cumulative
+        {range_sql}
+        ORDER BY cal_date
+    """
+    return _execute_df(sql, params=params, db_path=db_path, con=con)
+
+
+def get_p1_emergency_requests(
+    start_date: date | datetime | str | None = None,
+    end_date: date | datetime | str | None = None,
+    site_names: Sequence[str] | None = None,
+    category_names: Sequence[str] | None = None,
+    open_or_breached_only: bool = False,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    con: duckdb.DuckDBPyConnection | None = None,
+) -> pd.DataFrame:
+    """Returns P1 Emergency request records matching dimensional and date filters."""
+    where_sql, params = _build_filter_clause(
+        mapped_priority="P1",
+        start_date=start_date,
+        end_date=end_date,
+        site_names=site_names,
+        category_names=category_names,
+        table_alias="",
+    )
+    if open_or_breached_only:
+        where_sql = f"{where_sql} AND (NOT is_completed OR is_sla_breached)"
+
+    sql = f"""
+        SELECT
+            req_no,
+            request_month,
+            site_name,
+            category_name,
+            status,
+            source_channel,
+            flat_no,
+            raised_ts,
+            completed_ts,
+            sla_target_hrs,
+            hours_basis,
+            resolution_hrs,
+            is_completed,
+            is_sla_breached,
+            CASE
+                WHEN is_sla_breached THEN COALESCE(penalty_rate_rs, 0)
+                ELSE 0
+            END::BIGINT AS penalty_incurred_rs
+        FROM fact_requests
+        {where_sql}
+        ORDER BY raised_ts DESC, req_no
     """
     return _execute_df(sql, params=params, db_path=db_path, con=con)
 
@@ -428,9 +734,18 @@ def _run_cli_verification() -> None:
         capped_rows = int(penalties_all["is_cap_applied"].sum())
         total_gross = int(penalties_all["gross_penalty_rs"].sum())
         total_net = int(penalties_all["net_payable_penalty_rs"].sum())
+
+        trend_df = get_daily_volume_and_backlog_trend(con=con)
+        assert not trend_df.empty
+        assert (trend_df["open_backlog_eod"] >= 0).all()
+
+        p1_df = get_p1_emergency_requests(con=con)
+        assert len(p1_df) == int(vol_prio.loc[vol_prio["mapped_priority"] == "P1", "requests_raised"].iloc[0])
+
         print(
             f"\n[OK] All measure checks passed | statement_rows={len(penalties_all)} "
-            f"| capped_site_months={capped_rows} | gross_rs={total_gross:,} | net_rs={total_net:,}"
+            f"| capped_site_months={capped_rows} | gross_rs={total_gross:,} | net_rs={total_net:,} "
+            f"| trend_days={len(trend_df)} | p1_rows={len(p1_df)}"
         )
     finally:
         con.close()
