@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+import subprocess
 import sys
 
 import altair as alt
@@ -359,15 +360,47 @@ def _render_trend_charts(trend_df: pd.DataFrame) -> None:
         st.altair_chart(backlog_chart, width="stretch")
 
 
+def _ensure_warehouse_db() -> None:
+    """Ensures civicpulse.duckdb exists, auto-building from raw/parquet sources if missing."""
+    if DEFAULT_DB_PATH.exists():
+        return
+
+    processed_dir = ROOT_DIR / "data" / "processed"
+    raw_dir = ROOT_DIR / "data" / "raw"
+    req_parquet = processed_dir / "requests_clean.parquet"
+    tgt_parquet = processed_dir / "dim_targets.parquet"
+    raw_csvs = sorted(raw_dir.glob("AEFS_requests_20*.csv"))
+    raw_targets = raw_dir / "AEFS_requests_targets.csv"
+
+    with st.spinner("Building CivicPulse warehouse database..."):
+        if not (req_parquet.exists() and tgt_parquet.exists()):
+            if raw_csvs and raw_targets.exists():
+                subprocess.run(
+                    [sys.executable, str(ROOT_DIR / "src" / "ingestion" / "pipeline.py")],
+                    cwd=str(ROOT_DIR),
+                    check=True,
+                )
+            else:
+                st.error(
+                    f"Warehouse database not found at `{DEFAULT_DB_PATH}`, and source files "
+                    "are unavailable to rebuild it. Ensure `data/processed/civicpulse.duckdb` "
+                    "is committed or run `src/ingestion/pipeline.py` and "
+                    "`src/modeling/build_warehouse.py`."
+                )
+                st.stop()
+
+        from src.modeling.build_warehouse import build_warehouse
+
+        build_warehouse()
+
+
 def main() -> None:
     st.title("CivicPulse Aravali — Executive SLA & Operations Dashboard")
     st.caption(
         "Single-source metrics powered by `src/modeling/measures.py` and `civicpulse.duckdb`."
     )
 
-    if not DEFAULT_DB_PATH.exists():
-        st.error(f"Warehouse database not found at `{DEFAULT_DB_PATH}`. Run `src/modeling/build_warehouse.py` first.")
-        st.stop()
+    _ensure_warehouse_db()
 
     opts = load_filter_options()
     min_date: date = opts["min_date"]  # type: ignore[assignment]
