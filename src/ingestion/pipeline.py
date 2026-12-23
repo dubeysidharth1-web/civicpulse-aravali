@@ -64,8 +64,11 @@ def parse_mixed_dates(series: pd.Series) -> pd.Series:
     """Parses the 3 date formats found in AEFS exports safely."""
     s = series.astype(str).str.strip()
     s = s.replace({"nan": None, "None": None, "": None, "NaT": None})
-    parsed = pd.to_datetime(s, format="mixed", dayfirst=True, errors="coerce")
-    return parsed
+    # Parse ISO-8601 strings separately so dayfirst=True never swaps YYYY-MM-DD month/day in pandas 3.x
+    iso_mask = s.fillna("").str.match(r"^\d{4}-\d{2}-\d{2}")
+    iso_parsed = pd.to_datetime(s.where(iso_mask), format="ISO8601", errors="coerce")
+    other_parsed = pd.to_datetime(s.where(~iso_mask), format="mixed", dayfirst=True, errors="coerce")
+    return iso_parsed.fillna(other_parsed)
 
 
 def load_targets():
