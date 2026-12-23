@@ -4,6 +4,7 @@ pyarrow
 requests
 python-dotenv
 streamlit
+altair
 fastapi
 uvicorn
 scikit-learn

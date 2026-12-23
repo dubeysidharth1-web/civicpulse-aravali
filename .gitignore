@@ -8,4 +8,5 @@ data/processed/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 *.duckdb
+!data/processed/civicpulse.duckdb
 *.parquet
